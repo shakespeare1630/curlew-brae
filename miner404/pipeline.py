@@ -30,17 +30,13 @@ from witness_client import ExchangePending, RenderOptions, RenderRejected, Rende
 from . import geocost, patch, photo, prompts, selfpitch, texcost, tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
-from .budget import (CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, exact_case,
-                     worst_case)
+from .budget import (CALL_LIMIT, CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, call_credits,
+                     exact_case, worst_case)
 from .fallback import fallback_module
 from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
 
-SOL = "gpt-6.1-sol"  # patch edits (patch rounds, vertex and speed repairs), render repairs, the redraft and selects
-SOL_FULL = "gpt-6.2-sol"  # whole-module rewrites: the plan's full rounds, the planner's moves on them, the unstretch rewrites
-SOL_GATE = "gpt-6.2-sol"  # the step gate's asks
-SOL_TEXT = "gpt-6.2-sol"  # the text reads
-SOLS = (SOL, SOL_FULL)
+SOL = "gpt-6.2-sol"
 ASTRA = "gpt-6-astra"
 SELECT_EFFORT = "medium"
 GATE_EFFORT = "high"  # the step gate's effort
@@ -51,8 +47,8 @@ GARBAGE_PENALTY = 2.0
 ASTRA_MAX_OUTPUT = 22000
 EFFORT_MAX_OUTPUT = {"xhigh": 44000, "max": 64000}
 WALL_CAP = 42000  # the most output tokens any request asks for (_dispatch; the budget still plans with the caps above): the
-# provider ends a reply stream at about 900 s and writes 48-50 output tokens a second, so a reply that reaches 42,000 tokens
-# ends by about 871 s, "incomplete" (reason max_output_tokens) with its usage
+# provider ends a reply stream after a fixed time, and this cap is set so that a reply ends before that time; one that
+# reaches the cap comes back "incomplete" (reason max_output_tokens) with its usage
 WALL_RESEND_OFFSET = 7000  # a max whole rewrite capped at WALL_CAP is sent once more at its step's fallback, at this request id offset
 GRID_WEIGHT = 0.25
 PARENT_MARGIN = 0.25
@@ -65,7 +61,6 @@ CHAIN_ROOM = 24
 OPTIONAL_ROOM = 12
 DRAFT_ID = 1
 REDRAFT_ID = 50
-REDRAFTS = 3  # redraft requests in all (ids REDRAFT_ID, +10, +20) before the fallback when no draft writes a module
 REWRITE_BASE = 100
 REPAIR_OFFSET = 5000
 SELECT_ID = 9000
@@ -88,19 +83,37 @@ SPEED_HINTS = 4  # heaviest pixel loops named in the speed repair's request
 SPEED_FALLBACKS = 24  # earlier modules whose texture work is estimated when the shipped one stays over the limit
 WALK_RENDERS = 4  # earlier modules whose shipped form fitted_last renders after an end render hits the time limit
 # Below the full limit (budget.LOW_BUDGET):
-GATE_LOW_MAX_OUTPUT = 1500  # a gate ask's output cap (its JSON reply stays far below it)
-PATCH_LOW_MAX_OUTPUT = 12000  # a patch edit's output cap at high effort (recorded high patches: at most 8,305); xhigh keeps its cap
+GATE_LOW_MAX_OUTPUT = 4096  # a gate ask's output cap (its JSON reply stays far below it)
 # output tokens held for a module-writing call beyond the module it rewrites (a whole rewrite), and for a patch edit;
-# both are capped at RESERVE_OUTPUT's standard reserve. A max call is held at its full output cap (no SIZED_EXTRA entry).
-# The requests keep their output caps.
-SIZED_EXTRA = {"high": 8000, "xhigh": 20000}
-PATCH_HELD = {"high": 9000, "xhigh": 26000}
+# both are capped at RESERVE_OUTPUT's standard reserve. The requests keep their output caps.
+SIZED_EXTRA = {"high": 8000, "xhigh": 20000, "max": 30000}
+PATCH_HELD = {"high": 9000, "xhigh": 26000, "max": 26000}
 LATE_STEPS = (16, 15, 14, 13, 12, 11, 10, 9, 8)  # rounds 17-9 (step indexes): to high, then dropped, latest first
 MID_STEPS = (7, 6, 5, 4)  # rounds 8-5: to xhigh, then to high, then dropped, each pass latest first
 EARLY_STEPS = (3, 2, 1)  # rounds 4-2: to xhigh, then to high, after every move above
 ASTRA_STEPS = (6, 4, 1)  # rounds 7, 5, 2: from gpt-6-astra to xhigh once rounds 17-9 are at high, before any drop
-MAX_COST_RATIO = {"gpt-6.1-sol": 1.28, "gpt-6.2-sol": 2.19}  # below the full limit a max round is planned at this many
-# times the same round at xhigh
+LOW_ROUND_COST = {("gpt-6.2-sol", "max"): (14600, 9125)}  # reasoning and other input tokens of a max round
+
+# Round-12 astra patch: below the full limit, at round 12 (step index 11, the plan's first patch round), once the
+# plan's own call for that round is admitted, ONE gpt-6.2-astra high SEARCH/REPLACE patch of the same parent goes
+# out in its place: the same request (instructions, images, module, focus, gate notes, nudge) with the model
+# swapped and effort P12_EFFORT, when the exact-cost admission holds at its output cap P12_MAX_OUTPUT (p12_swap); its
+# output cap is then lowered, if needed, until the patch and its gate asks also fit at p12_cost (p12_cap); else the
+# round runs as planned. Its module gets the mechanical fixes (codefix.fix_module, as every module) before
+# its first render; it is gated as usual, the gate asks capped at P12_ASK_MAX_OUTPUT; then no round runs after
+# it (no round 13+, no tail); the end steps run as before. A capped or invalid astra reply (no module to gate)
+# stops nothing: the plan goes on from round 13 (advance). Only the astra patch and its gate asks are priced by
+# p12_estimate and p12_cost; every other call as before. The planner never sees it, so every request before it is
+# the plan's own, byte for byte.
+ASTRA62 = "gpt-6.2-astra"
+P12_EFFORT = "high"
+P12_STEP = 11  # round 12 (step index)
+P12_MAX_OUTPUT = 6000  # output cap of the astra patch (its SEARCH/REPLACE reply), lowered by p12_cap when the budget needs it
+P12_MIN_OUTPUT = 2000  # the lowest output cap the astra patch goes out with; below it the round runs as planned
+P12_ASK_MAX_OUTPUT = 1500  # output cap of each gate ask that judges the astra module (the patch rounds' gate ask cap)
+P12_ROOM = 5000  # credits the exact-cost admission keeps below the limit (instead of SAFETY and HARD_ROOM)
+P12_CHARS_PER_TOKEN = 2.5  # p12_estimate's input: int(chars / 2.5) + 1,500 per image; p12_cost: the larger of it and worst()'s
+P12_TOKENS_PER_IMAGE = 1500  # below the full limit; meant to stay above the real input of these requests
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -575,7 +588,7 @@ class PatientRenderer:
                     continue
                 wait = next(waits, None)
                 if wait is None:
-                    if getattr(response, "status_code", None) is None:  # RRA: no HTTP status and the waits are spent
+                    if getattr(response, "status_code", None) is None:  # no HTTP status and the waits are spent
                         raise self._give_up(error) from error
                     raise
                 time.sleep(wait)
@@ -670,10 +683,6 @@ class StagePlan:
     merge_rounds: int = 1
     render_cap: int = 0
     tail: tuple[Step, ...] = ()  # patch rounds after the last step, outside the planner (run_tail)
-    switch_at: int = 0  # > 0: steps [0, switch_at) run as planned, then `late` replaces the rest of the plan
-    late: tuple[Step, ...] = ()  # the steps from switch_at on (below the full limit planned with the late moves, fit_rest_low)
-    late_ask_cap: int = 0  # > 0: below the full limit, the gate asks' output cap from switch_at on
-    low_rule: str = ""  # a plan with max rounds: its planner below the full limit, "fixed" or "lower_max" (fit_rest_low)
 
 
 @dataclass
@@ -691,16 +700,11 @@ class Call:
     asks: tuple[float, ...] = ()  # below the full limit: what the budget holds for the gate asks that judge its module
 
 
-def sol_for(step: Step) -> str:
-    """The Sol model of a step's rewrites and of the planner's moves on it: SOL for a patch round, else SOL_FULL."""
-    return SOL if step.patch else SOL_FULL
-
-
 def sized_output(model: str, effort: str, patch_edit: bool, parent_tokens: float, cap: int) -> int:
     """Below the full limit: the output tokens the budget holds for a module-writing call that rewrites a module of
     `parent_tokens` tokens (a patch edit: a fixed amount), never more than the standard reserve for its output cap."""
     standard = RESERVE_OUTPUT.get((model, cap), cap)
-    if model not in SOLS or effort not in SIZED_EXTRA:
+    if model != SOL or effort not in SIZED_EXTRA:
         return standard
     return min(standard, PATCH_HELD[effort] if patch_edit else int(parent_tokens) + SIZED_EXTRA[effort])
 
@@ -750,9 +754,10 @@ def normalize(source: str, wrapper: str = WRAPPER) -> str:
     return inner + "\n" + wrapper
 
 
-# Low-object tilt at ship time (ship_low_tilt), where the photo-elevation pitch keeps the module level: an object whose box
-# (THREE.Box3 of the whole object) is less than LOW_TILT_HEIGHT as high as its larger width and depth, and not long and thin (its
-# smaller width and depth at least LOW_TILT_THIN of the larger), is tilted LOW_TILT degrees toward the cameras.
+# Ship-time low-object tilt (Pipeline.low_tilt): where the photo pass leaves the module to ship level, an object whose box
+# (THREE.Box3 of the whole object) is less than LOW_TILT_HEIGHT as high as its larger width and depth, and not long and
+# thin (its smaller width and depth at least LOW_TILT_THIN of the larger), is tilted LOW_TILT degrees toward the cameras.
+# Decided by one probe render (draft_low_tilt); the rule itself runs in the shipped module's wrapper (low_tilt_block).
 LOW_TILT = 22
 LOW_TILT_HEIGHT = Fraction(1, 2)
 LOW_TILT_THIN = Fraction(1, 4)
@@ -786,30 +791,20 @@ def before_bake(source: str, block: str) -> str | None:
     return source[:at] + block + source[at:]
 
 
-def low_tilt_holds(render: tilt.Render, source: str) -> bool:
-    """Whether the low-object rule holds for `source` (a module in its shipped form), read from one probe render
-    (low_tilt_block(probe=True), tilt.FB_PROBE: one front view); False when it does not hold, the probe shows nothing, the
-    module has no single bake line, a render is rejected or anything fails. Transport failures propagate as from every other
-    render. No model call."""
+def draft_low_tilt(render: tilt.Render, source: str) -> int:
+    """LOW_TILT when the low-object rule holds for `source` (a module in its shipped form), read from one probe render
+    (low_tilt_block(probe=True), tilt.FB_PROBE: one front view), else 0 (the rule does not hold, the probe shows nothing,
+    a rejected render, any failure). Transport failures propagate as from every other render. No model call."""
     probe = before_bake(source, low_tilt_block(True))
     if probe is None:
-        return False
+        return 0
     try:
-        return bool(tilt.probe_low(render(probe, tilt.FB_PROBE)))
+        low = tilt.probe_low(render(probe, tilt.FB_PROBE))
     except tilt.PASS_THROUGH:
         raise
-    except Exception:  # noqa: BLE001  the tilt only ever turns the module; it must never cost one
-        return False
-
-
-def ship_low_tilt(render: tilt.Render, source: str) -> str:
-    """`source` (a module in its shipped form that the photo-elevation pitch keeps level) with the low-object rule before its
-    bake (low_tilt_block: turned LOW_TILT degrees toward the cameras at run time) when the model does not pitch its whole
-    object itself (selfpitch.keeps_own_pitch: a forward X rotation of 5 degrees or more, or one that cannot be read) and the
-    rule holds for it (low_tilt_holds, one probe render); else `source` as it is. No model call."""
-    if selfpitch.keeps_own_pitch(source) or not low_tilt_holds(render, source):
-        return source
-    return before_bake(source, low_tilt_block()) or source
+    except Exception:  # noqa: BLE001  the decision only ever turns the module to ship; it must never cost one
+        return 0
+    return LOW_TILT if low else 0
 
 
 class Pipeline:
@@ -827,9 +822,11 @@ class Pipeline:
         self.wrapper = WRAPPER
         self.closeup: list[dict[str, Any]] = []
         self.instructions = prompts.GENERATE_CHAIN
+        self.slant_routed = False  # True below when the photo shows a long thin object slanting across it
         try:
             if photo.slanted_long_object(image):  # a long thin object slanting across the photo keeps that slant (no calls)
                 self.instructions = prompts.GENERATE_CHAIN_SLANT
+                self.slant_routed = True
         except Exception:  # noqa: BLE001  the photo check only picks the system text; never let it cost a module
             pass
         self.astra_cap = ASTRA_MAX_OUTPUT
@@ -837,8 +834,8 @@ class Pipeline:
         self.end_reserve = 0.0
         self.gate_notes = ""
         self.cut = False  # below the full limit: True once a round is not sent at its planned model and effort (no tail)
-        self.switched = False  # True from the plan's switch_at step on (plan.late)
-        self.ask_cap = GATE_LOW_MAX_OUTPUT  # below the full limit: a gate ask's output cap (plan.late_ask_cap after the switch)
+        self.p12_done = False  # True once the astra patch of round 12 goes out (no round runs after it), False
+        # again when its reply writes no module to gate (capped or invalid: the plan goes on)
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
         self.end_others: list[Candidate] = []  # set by run_stages before the end steps
@@ -925,7 +922,7 @@ class Pipeline:
         ratio = min(1.0, max(PATCH_FLOOR, sum(self.patch_ratios) / len(self.patch_ratios))) if self.patch_ratios else PATCH_PRIOR
         usable = CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve
         text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
-        judge = worst_case(SOL_GATE, 4000, 9, SELECT_MAX_OUTPUT)
+        judge = worst_case(SOL, 4000, 9, SELECT_MAX_OUTPUT)
 
         def rewrite_cost(step: Step) -> float:
             model, effort = step.rewrites[0]
@@ -950,8 +947,7 @@ class Pipeline:
                 spent += 2 * SELECT_CALL_CREDITS
             return True
 
-        xhigh = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0] == (sol_for(rest[i]), "xhigh")
-                 and (rest[i].patch or not self.plan.low_rule)]  # with low_rule only patch rounds go from xhigh to high
+        xhigh = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0] == (SOL, "xhigh")]
         astra = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0][0] == ASTRA]
         lowered = len(xhigh) // 2
         moves = ([("high", i) for i in xhigh[:lowered]]
@@ -959,7 +955,7 @@ class Pipeline:
         for kind, i in moves:
             if fits():
                 break
-            rest[i] = replace(rest[i], rewrites=((sol_for(rest[i]), kind),))
+            rest[i] = replace(rest[i], rewrites=((SOL, kind),))
         return rest
 
     def fit_rest_low(self, base: Sequence[Step], index: int, module: Candidate) -> Sequence[Step]:
@@ -973,13 +969,7 @@ class Pipeline:
         each rewrite fits under SAFETY at its sized reserve with its gate asks, and under the limit itself (less
         HARD_ROOM) at its full output cap.
         run_steps calls this before every round with the original plan, so a step dropped before one round can still
-        run at a later round if the spend allows.
-        With plan.low_rule set (rounds 3-11 max rewrites, the last two rounds patch edits) the moves are only the standard
-        planner's: the later half of the xhigh patch rounds to high, gpt-6-astra steps to xhigh, then the other xhigh patch
-        rounds to high. With "fixed" no max round is lowered here and no round is dropped: advance() sends a max round at
-        its fallback when the max call does not fit, and leaves the round out when the fallback does not fit either. With
-        "lower_max" the max rounds then go to xhigh and then rounds are dropped, each pass latest first. A max round is
-        planned at MAX_COST_RATIO times the same round at xhigh, and held at its full output cap (sized_output)."""
+        run at a later round if the spend allows."""
         rest = list(base[index:])
         chars = len(module.raw) * (1 + (MODULE_GROWTH - 1) * len(rest) / 9)
         size = chars / MODULE_CHARS_PER_TOKEN
@@ -987,13 +977,11 @@ class Pipeline:
         usable = CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve
         ceiling = CREDIT_LIMIT * (1 - HARD_ROOM)
         text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
-        costs = ROUND_COST
+        costs = {**ROUND_COST, **LOW_ROUND_COST}
         asks_by_views = {views: self.gate_reserve(views) for views in {step.gate_views for step in rest}}
 
         def rewrite_cost(step: Step) -> float:
             model, effort = step.rewrites[0]
-            if effort == "max" and model in MAX_COST_RATIO:  # a max round: the same round at xhigh, times the ratio
-                return MAX_COST_RATIO[model] * rewrite_cost(replace(step, rewrites=((model, "xhigh"),)))
             reasoning, other = costs.get((model, effort), costs[(SOL, "xhigh")])
             weights = PRICING["models"][model]
             return (weights["input_credits_per_token"] * (other + size)
@@ -1017,43 +1005,23 @@ class Pipeline:
             return True
 
         at = lambda steps: [k - index for k in steps if index <= k < index + len(rest)]  # step indexes -> rest positions
-        if self.plan.low_rule:  # a plan with max rounds: the standard planner's moves on its patch rounds and gpt-6-astra
-            # steps only; "lower_max" then moves max rounds to xhigh and then drops rounds, each pass latest first
-            edits = [i for i in range(len(rest) - 1, -1, -1)
-                     if rest[i].patch and rest[i].rewrites[:1] == ((sol_for(rest[i]), "xhigh"),)]
-            half = len(edits) // 2
-            moves = ([("high", i) for i in edits[:half]]
-                     + [("xhigh", i) for i in range(len(rest) - 1, -1, -1)
-                        if rest[i].rewrites[:1] and rest[i].rewrites[0][0] == ASTRA]
-                     + [("high", i) for i in edits[half:]])
-            if self.plan.low_rule == "lower_max":
-                moves += ([("xhigh", i) for i in range(len(rest) - 1, -1, -1)
-                           if rest[i].rewrites[:1] == ((sol_for(rest[i]), "max"),)]
-                          + [("drop", i) for i in range(len(rest) - 1, 0, -1)])
-        elif self.switched:  # after the plan's switch: rounds 9 on to high, then dropped (latest first); rounds 8-5 to
-            # high, then dropped (latest first); rounds 4-2 to high
-            late = tuple(range(len(base) - 1, 7, -1))
-            moves = ([("high", i) for i in at(late)] + [("drop", i) for i in at(late) if i]
-                     + [("high", i) for i in at(MID_STEPS)] + [("drop", i) for i in at(MID_STEPS) if i]
-                     + [("high", i) for i in at(EARLY_STEPS)])
-        else:
-            moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
-                      and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
-                     + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
-                     + [("drop", i) for i in at(MID_STEPS) if i]
-                     + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
+        moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
+                  and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
+                 + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
+                 + [("drop", i) for i in at(MID_STEPS) if i]
+                 + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
         for kind, i in moves:
             if fits():
                 break
             if not rest[i].rewrites:
                 continue
-            now, sol = rest[i].rewrites[0], sol_for(rest[i])
+            now = rest[i].rewrites[0]
             if kind == "drop":
                 rest[i] = replace(rest[i], rewrites=())
-            elif kind == "xhigh" and (now[0] == ASTRA or now == (sol, "max")):
-                rest[i] = replace(rest[i], rewrites=((sol, "xhigh"),), fallback=(sol, "high"))
-            elif kind == "high" and now in ((sol, "xhigh"), (sol, "max")) or kind == "high" and now[0] == ASTRA:
-                rest[i] = replace(rest[i], rewrites=((sol, "high"),), fallback=None)
+            elif kind == "xhigh" and (now[0] == ASTRA or now == (SOL, "max")):
+                rest[i] = replace(rest[i], rewrites=((SOL, "xhigh"),), fallback=(SOL, "high"))
+            elif kind == "high" and now in ((SOL, "xhigh"), (SOL, "max")) or kind == "high" and now[0] == ASTRA:
+                rest[i] = replace(rest[i], rewrites=((SOL, "high"),), fallback=None)
         return rest
 
     def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int) -> dict[str, dict]:
@@ -1077,7 +1045,7 @@ class Pipeline:
 
     def ask_call(self, request_id: int, first: bytes, second: bytes, angle: str, max_output: int = GATE_MAX_OUTPUT) -> Call:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        return Call(request_id, SOL_GATE, prompts.JUDGE_SYSTEM, [
+        return Call(request_id, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
@@ -1086,23 +1054,33 @@ class Pipeline:
 
     def gate_reserve(self, views: int = 2) -> tuple[float, ...]:
         """Below the full limit: what the budget holds for the asks of one gate (their size does not depend on the
-        renders): each at its full output cap (GATE_LOW_MAX_OUTPUT; the plan's late_ask_cap after its switch)."""
-        return tuple(self.worst(self.ask_call(0, b"", b"", angle, self.ask_cap)) for angle in GATE_ANGLES[:views])
+        renders): each at its full output cap GATE_LOW_MAX_OUTPUT."""
+        return tuple(self.worst(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
         if len(parent.shots) < 2 or len(child.shots) < 2:
             return False
         if LOW_BUDGET:  # below the full limit a gate ask is capped lower
-            max_output = min(max_output, self.ask_cap)
+            max_output = min(max_output, GATE_LOW_MAX_OUTPUT)
+        p12 = LOW_BUDGET and self.p12_done  # the gate of the astra module (no other gate runs after it)
+        if p12:
+            max_output = min(max_output, P12_ASK_MAX_OUTPUT)
         asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
                 (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
         calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
                  for offset, (first, second, angle, _) in enumerate(asks)]
+        if p12:  # all asks or none, each held at its full output cap (p12_cost) and admitted on the exact-cost line
+            for call in calls:
+                call.reserve_output, call.p12 = call.max_output_tokens, True
+            if not self.p12_fits([self.p12_cost(call) for call in calls]):
+                self.gate_notes = ""
+                self.cut = True
+                return False
         # below the full limit, all asks or none: they must fit at their full output cap, under SAFETY and under the
         # limit itself (at the full limit each ask is admitted on its own)
-        if LOW_BUDGET and not (self.budget.allows([self.worst(call) for call in calls])
-                               and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
+        if LOW_BUDGET and not p12 and not (self.budget.allows([self.worst(call) for call in calls])
+                                           and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
             self.gate_notes = ""
             self.cut = True
             return False
@@ -1161,6 +1139,10 @@ class Pipeline:
         admitted: list[Call | None] = []
         for call, sendable in zip(calls, self.under_limit(calls), strict=True):
             call.estimate = self.worst(call)
+            if getattr(call, "p12", False):  # the astra patch and its gate asks, on the exact-cost line (p12_reserve)
+                call.estimate = self.p12_cost(call)  # held at p12_cost (its full output cap), released by _dispatch's settle
+                admitted.append(call if self.p12_reserve(call.estimate) else None)
+                continue
             reserve = self.budget.reserve_hard if call.hard else self.budget.reserve
             admitted.append(call if sendable and reserve(call.estimate) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
@@ -1234,8 +1216,6 @@ class Pipeline:
         ])
         if patch_edit:
             call.instructions = prompts.patch_instructions(self.instructions)
-            if LOW_BUDGET and effort == "high":  # below the full limit a high patch edit's request is capped lower
-                call.max_output_tokens = min(call.max_output_tokens, PATCH_LOW_MAX_OUTPUT)
         if LOW_BUDGET:  # held at the parent module's size plus an allowance; the request keeps its output cap
             call.reserve_output = sized_output(model, effort, patch_edit, len(parent.raw) / MODULE_CHARS_PER_TOKEN,
                                                call.max_output_tokens)
@@ -1402,7 +1382,7 @@ class Pipeline:
         """Text read-out: one Sol call that transcribes the photo's visible text; the block appended to the module-writing
         system text, or "" when there is none or the reply cannot be read."""
         content = [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup]
-        call = Call(TEXT_READ_ID, SOL_TEXT, prompts.TR_SYSTEM, content, "high", 16384, text=prompts.tr_schema())
+        call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, content, "high", 16384, text=prompts.tr_schema())
         try:
             reply = self.run_stage(pool, [call])[0]
             items = json.loads(reply.output_text)["texts"] if reply is not None else []
@@ -1410,8 +1390,7 @@ class Pipeline:
             return ""
         agreed = None  # no second read (nothing legible, or the read failed): the first read is kept as is
         if any(readable(item.get("text", "")) for item in items[:12]):
-            check = Call(TEXT_CHECK_ID, SOL_TEXT, prompts.TR_SYSTEM, content, "high" if LOW_BUDGET else "max", 16384,
-                         text=prompts.tr_schema())  # below the full limit at high (a max read can run into its cap)
+            check = Call(TEXT_CHECK_ID, SOL, prompts.TR_SYSTEM, content, "max", 16384, text=prompts.tr_schema())
             try:
                 second = self.run_stage(pool, [check])[0]
                 agreed = {text_key(c.get("text", "")) for c in json.loads(second.output_text)["texts"]} if second is not None else None
@@ -1432,6 +1411,8 @@ class Pipeline:
                 "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
 
     def run_stages(self, plan: StagePlan) -> str:
+        if not self.slant_routed:  # rounds 3 and 5 keep their short guide only when a long thin object slants across the photo
+            plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.steps))
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.wrapper = chain_wrapper(plan.fill)
@@ -1454,11 +1435,6 @@ class Pipeline:
                 calls = [self.module_call(REDRAFT_ID + i, SOL, "high", [], draft.start)
                          for i, draft in enumerate(plan.drafts[:3])]
                 survivors = [c for c in self.modules(pool, calls, [f"e{i}" for i in range(len(calls))]) if c is not None]
-            for again in range(1, REDRAFTS):  # still no module: the redraft once more, under a request id of its own
-                if survivors:
-                    break
-                calls = [self.module_call(REDRAFT_ID + 10 * again, SOL, "high", [], plan.drafts[0].start)]
-                survivors = [c for c in self.modules(pool, calls, ["e0"]) if c is not None]
             if not survivors:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
@@ -1471,18 +1447,7 @@ class Pipeline:
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             steps = list(routed)
-            if plan.switch_at:  # the rounds before switch_at exactly as planned; then plan.late, for the planner too
-                at = plan.switch_at
-                survivors = self.run_steps(pool, survivors, routed, steps, 0, at)
-                routed = [*routed[:at], *plan.late]
-                steps = [*steps[:at], *plan.late]
-                self.plan = replace(plan, steps=tuple(routed), switch_at=0, late=())
-                self.switched = True
-                if LOW_BUDGET and plan.late_ask_cap:
-                    self.ask_cap = plan.late_ask_cap
-                survivors = self.run_steps(pool, survivors, routed, steps, at, len(steps))
-            else:
-                survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
+            survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
@@ -1568,7 +1533,7 @@ class Pipeline:
         if not stretches_whole_object(winner.raw):
             return winner
         for request_id, text in ((9790, 'In this step change only how the proportions are made. The module scales the whole object, or the group that holds it, by different amounts along different axes. Remove that scale and build the same proportions into the parts by changing the numbers that define them: the size arguments of each geometry (widths, heights, depths, radii, lengths), the points of profiles, shapes and paths, and the positions of the parts. Do not move the stretch into another scale: no scale.set, scale.x, scale.y, scale.z or geometry.scale with different values along different axes for this. Keep every other part, color and material as it is.'), (9791, "This step has one job. The module stretches the whole object, or the group that holds all of it, with a scale that differs between the axes (a scale.set with unequal values, or a scale.x, scale.y or scale.z set on that object). Remove that scale and give the object the same final proportions through the parts themselves:\n1. Work out the factor the stretch applies along X, along Y and along Z.\n2. Change every part's own size parameters by those factors: widths, heights and depths, radii and lengths, profile and path points, extrusion depths.\n3. Move every part by the same factors: multiply each position along X, Y and Z, nested groups and instances included.\n4. For a rotated part, apply the factors along the object's axes, not along the part's own axes.\n5. Use no scale call with different values along different axes for this, on any object or geometry.\nThen check the renders against the target: the overall width, height and depth must match it as before. Keep every color, material, texture, count and detail, and the structure of the code, exactly as they are; change only the numbers this needs.")):
-            call = self.rewrite_call(request_id, SOL_FULL, "xhigh", winner, "", " " + text)
+            call = self.rewrite_call(request_id, SOL, "xhigh", winner, "", " " + text)
             if LOW_BUDGET:
                 # below the full limit no room is kept for this call: it is held at its full output cap and sent only if that
                 # fits under the limit itself; when it does not, unflagged() in run_stages picks the module that ships
@@ -1680,13 +1645,29 @@ class Pipeline:
         return Candidate(f"{winner.name}.fast", source, b"", b"", raw, parent=winner)
 
     def ship_pitch(self, source: str, front: bytes) -> str:
-        """The pitch of the module to ship, renders only: the photo-elevation pitch at the front camera (tilt.py; the module
-        as it is unless every check passes), and where that keeps the module level, the low-object tilt (ship_low_tilt: one
-        probe render). One pitch at most."""
+        """The pitch of the module to ship: the photo-elevation pitch (tilt.pitch), and where that leaves the module level,
+        the low-object tilt (low_tilt). Renders only, the module as it is unless every check of a pass holds; at most one
+        pass changes it, so pitches never stack."""
         shipped = tilt.pitch(self.renderer.render, self.image, source, front, FRONT_JUDGE)
         if shipped != source:
             return shipped
-        return ship_low_tilt(self.renderer.render, source)
+        return self.low_tilt(source)
+
+    def low_tilt(self, source: str) -> str:
+        """`source` (the module to ship in its fitted form, left level by the photo pass) with the low-object rule before
+        its bake (low_tilt_block) when the rule holds for it (draft_low_tilt: one probe render), its wrapper turns nothing
+        (no root rotation) and the model does not pitch its whole object itself (selfpitch.keeps_own_pitch: a forward X
+        rotation of selfpitch.MIN_DEGREES or more, or one that cannot be read); else `source` as it is. The rule runs in
+        the wrapper before the bake and the fit: the whole object turns LOW_TILT degrees toward the cameras, then it is
+        baked, centred and scaled uniformly into the unit box. A rejected probe keeps `source`; transport failures propagate
+        as from every other render. No model call."""
+        head = source.rfind(tilt.GENERATE)
+        if head < 0 or "root.rotation" in source[head:] or selfpitch.keeps_own_pitch(source):
+            return source
+        tilted = before_bake(source, low_tilt_block())
+        if tilted is None or draft_low_tilt(self.renderer.render, source) != LOW_TILT:
+            return source
+        return tilted
 
     def fitted_last(self, winner: Candidate, plan: StagePlan) -> str:
         if not winner.raw:
@@ -1753,6 +1734,9 @@ class Pipeline:
         return kept[:plan.draft_keep]
 
     def advance(self, pool: ThreadPoolExecutor, survivors: list[Candidate], step: Step, index: int) -> list[Candidate]:
+        if self.p12_done:
+            self.cut = True  # no round runs after the astra patch of round 12
+            return survivors
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
         made: list[tuple[Candidate, str, str]] = []  # each call's parent, focus and extra (for a re-send of a capped max rewrite)
@@ -1771,6 +1755,8 @@ class Pipeline:
                 if LOW_BUDGET:
                     if not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                         continue  # a rewrite is sent only with room left for the asks of the gate that judges it
+                    if step.patch and index == P12_STEP and not self.p12_done:  # round 12, its planned call admitted:
+                        call = self.p12_swap(call, request_id, parent, focus, extra, len(asks), tuple(full))
                     held += [self.worst(call), *asks]
                     full.append(self.worst(call, call.max_output_tokens))
                     call.asks = asks
@@ -1780,8 +1766,12 @@ class Pipeline:
                 names.append(f"r{index}.{position}.{number}")
                 made.append((parent, focus, extra))
                 owners.append(position)
+        if any(one.model == ASTRA62 for one in calls):
+            self.p12_done = True  # the astra patch goes out now; gated below, then the rounds end
         sent = self.budget.calls
         children = self.modules(pool, calls, names, bases if step.patch else None)
+        if self.p12_done and all(child is None for child, one in zip(children, calls, strict=True) if one.model == ASTRA62):
+            self.p12_done = False  # a capped or invalid astra reply (no module to gate): the plan goes on (round 13+)
         if LOW_BUDGET and (self.budget.calls == sent or any((one.model, one.effort) not in self.plan.steps[index].rewrites
                                                              for one in calls)):
             self.cut = True  # dropped, not admitted, lowered by the planner or sent at its fallback
@@ -1812,6 +1802,76 @@ class Pipeline:
                 self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
         return kept
 
+    def p12_swap(self, call: Call, request_id: int, parent: Candidate, focus: str, extra: str, views: int,
+                 full: tuple[float, ...]) -> Call:
+        """Below the full limit, at round 12 once the round's own planned `call` is admitted: the astra patch of
+        `parent` - this round's own request with model gpt-6.2-astra (P12_EFFORT) - in its place when the exact-cost
+        admission holds (p12_fits): the credits spent and held, the full-cap costs `full` of the calls this round admitted
+        before it, the astra patch at P12_MAX_OUTPUT and the `views` asks of its gate at P12_ASK_MAX_OUTPUT (each priced by
+        p12_estimate on the request's own text and images) fit within the limit less P12_ROOM, with the calls within the
+        call limit. Its output cap is then p12_cap's: the largest, at most P12_MAX_OUTPUT, at which the same calls priced by
+        p12_cost fit that line too, so the patch and its asks are held at p12_cost on that line (run_stage, judge_pick:
+        p12_reserve). Otherwise, or with a cap below P12_MIN_OUTPUT, `call`, unchanged."""
+        astra = self.rewrite_call(request_id, ASTRA62, P12_EFFORT, parent, focus, extra, True)
+        astra.max_output_tokens = P12_MAX_OUTPUT
+        astra.reserve_output, astra.p12 = P12_MAX_OUTPUT, True
+        asks = [self.ask_call(0, b"", b"", angle, P12_ASK_MAX_OUTPUT)
+                for angle in GATE_ANGLES[:views]]  # the gate asks judge_pick sends for the astra module
+        if not self.p12_fits([*full, self.p12_estimate(astra), *map(self.p12_estimate, asks)]):
+            return call
+        held = [*full, *map(self.p12_cost, asks)]
+        cap = self.p12_cap(astra, held)
+        if cap < P12_MIN_OUTPUT:
+            return call
+        astra.max_output_tokens = astra.reserve_output = cap
+        return astra if self.p12_fits([*held, self.p12_cost(astra)]) else call
+
+    def p12_cap(self, call: Call, others: Sequence[float]) -> int:
+        """The largest output cap, at most P12_MAX_OUTPUT, at which p12_cost(call) fits within the limit less P12_ROOM next
+        to the credits spent and held and `others`. Each output token taken off the cap takes at least the model's lower
+        output price off p12_cost."""
+        call.max_output_tokens = P12_MAX_OUTPUT
+        cost = self.p12_cost(call) + sum(others)
+        with self.budget._lock:
+            over = self.budget.credits + self.budget._reserved_credits + cost - (CREDIT_LIMIT - P12_ROOM)
+        if over <= 0:
+            return P12_MAX_OUTPUT
+        weights = PRICING["models"][call.model]
+        return P12_MAX_OUTPUT - math.ceil(over / min(weights["output_credits_per_token"],
+                                                     weights["long_output_credits_per_token"]))
+
+    def p12_estimate(self, call: Call) -> float:
+        """The astra patch's and its gate asks' admission price (p12_swap): pricing.json credits (budget.call_credits,
+        long-context rates included) at the call's output cap for an input of int(text chars / P12_CHARS_PER_TOKEN) +
+        P12_TOKENS_PER_IMAGE per image, the patch-round estimate."""
+        text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
+        images = sum(1 for c in call.content if c["type"] == "input_image")
+        return call_credits(call.model, int(text_chars / P12_CHARS_PER_TOKEN) + images * P12_TOKENS_PER_IMAGE,
+                            call.max_output_tokens)
+
+    def p12_cost(self, call: Call) -> float:
+        """The one price the astra patch and its gate asks are held at (p12_swap, run_stage, judge_pick): the larger of
+        p12_estimate and worst()'s at the call's output cap (chars / 3 + 3,000 per image, the input held for every other
+        call). So these calls are never held below what the full-cap check would hold for them."""
+        return max(self.p12_estimate(call), self.worst(call, call.max_output_tokens))
+
+    def p12_fits(self, estimates: Sequence[float]) -> bool:
+        """The exact-cost line: whether calls costing `estimates` (each at its full output cap) fit next to the
+        credits spent and held within the limit less P12_ROOM, and next to the calls made and held within the call limit."""
+        with self.budget._lock:
+            return (self.budget.calls + self.budget._reserved_calls + len(estimates) <= CALL_LIMIT
+                    and self.budget.credits + self.budget._reserved_credits + sum(estimates) <= CREDIT_LIMIT - P12_ROOM)
+
+    def p12_reserve(self, estimate: float) -> bool:
+        """Budget.reserve on the exact-cost line (p12_fits) instead of SAFETY or HARD_ROOM."""
+        with self.budget._lock:
+            if (self.budget.calls + self.budget._reserved_calls + 1 > CALL_LIMIT
+                    or self.budget.credits + self.budget._reserved_credits + estimate > CREDIT_LIMIT - P12_ROOM):
+                return False
+            self.budget._reserved_calls += 1
+            self.budget._reserved_credits += estimate
+            return True
+
     @staticmethod
     def best(candidates: list[Candidate], judgements: dict[str, Judgement]) -> Candidate:
         def key(item: tuple[int, Candidate]) -> tuple[float, int]:
@@ -1835,8 +1895,7 @@ def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: St
         return fallback_module(image)
 
 
-ROUND_COST = {("gpt-6-astra", "high"): (494, 10313), ("gpt-6.1-sol", "xhigh"): (10712, 9125), ("gpt-6.1-sol", "high"): (748, 9575),
-              ("gpt-6.2-sol", "xhigh"): (10712, 9125), ("gpt-6.2-sol", "high"): (748, 9575)}
+ROUND_COST = {("gpt-6-astra", "high"): (494, 10313), ("gpt-6.2-sol", "xhigh"): (10712, 9125), ("gpt-6.2-sol", "high"): (748, 9575)}
 SELECT_CALL_CREDITS = 15731
 MODULE_GROWTH = 1.15
 
